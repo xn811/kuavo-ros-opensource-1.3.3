@@ -25,8 +25,10 @@ class FingerRetargeter:
 
     def __init__(
             self, thumb_swap=False, thumb_aux_value=100,
-            finger_close_denominators=None):
+            finger_close_denominators=None, enable_thumb_swing=True):
         self.thumb_swap = bool(thumb_swap)
+        self.enable_thumb_swing = bool(enable_thumb_swing)
+        self.thumb_swing_channel = 1 if self.thumb_swap else 0
         self.thumb_aux_value = None if thumb_aux_value is None else int(
             np.clip(thumb_aux_value, 0, 100)
         )
@@ -70,6 +72,7 @@ class FingerRetargeter:
         if palm_size < 0.025:
             return None
 
+        thumb_cmc = points[1]
         thumb_mcp, thumb_ip, thumb_tip = points[2], points[3], points[4]
         index_root, index_tip = points[5], points[9]
         middle_root, middle_tip = points[10], points[14]
@@ -91,8 +94,17 @@ class FingerRetargeter:
             return None
         z_axis /= np.linalg.norm(z_axis)
 
-        thumb_vector = thumb_tip - wrist
-        thumb_vector /= max(np.linalg.norm(thumb_vector), 1e-9)
+        # Original wrist-to-tip thumb abduction feature, kept for easy rollback:
+        # thumb_vector = thumb_tip - wrist
+        # thumb_vector /= max(np.linalg.norm(thumb_vector), 1e-9)
+        # thumb_abduction = float(np.dot(thumb_vector, z_axis))
+
+        # Trial p1-p2 metacarpal direction: reduce distal thumb bend coupling.
+        thumb_vector = thumb_mcp - thumb_cmc
+        thumb_vector_length = float(np.linalg.norm(thumb_vector))
+        if thumb_vector_length < 1e-7:
+            return None
+        thumb_vector /= thumb_vector_length
         thumb_abduction = float(np.dot(thumb_vector, z_axis))
 
         # Original p2-p3-p4 signed-angle thumb bend implementation, kept for
@@ -190,10 +202,14 @@ class FingerRetargeter:
             finger_close / self.finger_close_denominators, 0.0, 1.0
         )
 
+        if not self.enable_thumb_swing:
+            thumb_rotation_close = 0.0
         thumb_channels = np.array([thumb_rotation_close, thumb_bend_close])
         if self.thumb_swap:
             thumb_channels = thumb_channels[::-1]
-        if self.thumb_aux_value is None:
+        if not self.enable_thumb_swing or self.thumb_aux_value is None:
+            # Disabling swing also bypasses the legacy max(rotation, bend)
+            # combination and fixed auxiliary value: flexion stays independent.
             thumb_primary, thumb_aux = thumb_channels
         else:
             # Reference task1 bags use [thumb_close, 100, index, middle,
@@ -211,4 +227,7 @@ class FingerRetargeter:
             beta = np.where(raw < previous, 0.98, np.array([0.65, 0.55, 0.75, 0.75, 0.75, 0.75]))
             filtered = previous + beta * (raw - previous)
         state["filtered"] = np.clip(filtered, 0.0, 1.0)
+        if not self.enable_thumb_swing:
+            # Apply after filtering so even a previous nonzero value cannot leak.
+            state["filtered"][self.thumb_swing_channel] = 0.0
         return np.rint(state["filtered"] * 100.0).astype(np.uint8)

@@ -17,9 +17,7 @@ CONTROL_MD5 = {
     "/robot_head_motion_data": "400001e7cf73111efbced59084cb481a",
 }
 
-# Exact topic/type contract observed in:
-# /mnt/data1/kuavo_tum_data/task1_bottle_pick/
-# vr_record_2026-06-02-14-59-53.bag
+# Topic and message-type contract from the Quest3 task1 bottle-pick reference bag.
 TASK1_BOTTLE_PICK_TOPICS = OrderedDict([
     ("/kuavo_arm_traj", "sensor_msgs/JointState"),
     ("/control_robot_hand_position", "kuavo_msgs/robotHandPosition"),

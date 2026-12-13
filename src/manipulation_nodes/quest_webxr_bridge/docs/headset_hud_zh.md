@@ -4,10 +4,38 @@
 文字，以及每个状态下操作员应该做什么。以后修改 HUD code、英文文字或状态机时，必须
 同步更新本文的完整对照和流程说明。
 
-3D HUD 英文文字来自 `src/quest_webxr_bridge/webxr_server.py`，浏览器 DOM HUD
-文字来自 `src/quest_webxr_bridge/head_pose_client.js`，状态编号来自
-`src/quest_webxr_bridge/gesture_control.py`。若本文与运行画面不一致，应以代码和
-`/quest_webxr_kuavo_bridge/status` 的实时状态为准。
+开启 `enable_head_camera:=true` 后，手势状态和倒计时位于视频面板上方。
+视频自身的 `WAITING FOR HEAD CAMERA`（等待相机出图）和
+`HEAD CAMERA DISCONNECTED`（超过 1 秒未收到新图像）提示不属于手势状态编号，
+不会切换遥操状态。来帧后自动恢复；具体参数见
+[`head_camera_preview_zh.md`](head_camera_preview_zh.md)。
+
+HUD 英文文字的代码来源是
+`src/quest_webxr_bridge/webxr_server.py`，状态编号来源是
+`src/quest_webxr_bridge/gesture_control.py`。若本文与运行画面不一致，应以这两个文件和
+桥接节点的实时状态为准。仿真状态话题是 `/quest_webxr_kuavo_bridge/status`，真机状态话题是
+`/quest_webxr_real/quest_webxr_kuavo_bridge/status`。
+
+## 单手模式提示与手势覆盖
+
+启动参数 `teleop_side:=left/right/both`，默认 `both`。下表原有双手提示描述 `both`；
+`left` / `right` 模式下，2D 中文叠层和 3D 英文提示都标明当前侧，且只要求选中人手与头显跟踪。
+机器人自动准备、回 L、完整退出仍移动双臂。
+
+- code 0/1：等待选中手；该手张开、掌心向上 5 秒启动。
+- code 3：选中侧遥操；该手做“6”并静止保持 3 秒暂停。
+- code 8/10/26：仅选中手对齐对应侧姿态并参与标定，头显仍需稳定。
+- code 12：暂停菜单，选中手掌心向上 5 秒回 L，或捏合 2 秒请求退出。
+- code 13/14/15：选中手捏合 2 秒 → 释放 1 秒 → 静止做“6”3 秒确认完全退出。
+- code 17/19：选中手回安全位置；静止做“6”3 秒中止恢复并暂停。
+- code 22：选中手掌心向上，确认机器人双臂回 L。
+- **code 27 `PAUSE_CONFIRMING`**：单手“6”暂停确认倒计时。机械臂已保持，手指不再更新；
+  松开手势取消确认，进入原标定锚点下的安全低速恢复。跟踪无效会中止确认并保持。
+
+“6”= 拇指和小指伸展，食指、中指、无名指弯曲。手腕位置/朝向超出起始参考的
+2.5 cm / 0.20 rad 容差会重启确认计时；跟踪丢失清零。普通握拳/捏取不作为单手暂停。
+两节点状态都包含 `teleop_side`，适配器还显示 `teleop_reference_ready`。
+单手 IK 接管要求保持参考已建立；选侧不一致会以 `TELEOP_SIDE_MISMATCH` 阻止运动。
 
 ## 1. HUD 状态完整对照
 
@@ -16,7 +44,7 @@
 | 0 | `WAITING FOR BOTH HANDS` | 等待双手 | 系统还没有取得连续有效的双手和头部追踪。把双手放在 Quest 摄像头视野内并保持稳定，不要做启动手势。 |
 | 1 | `OPEN HANDS + PALMS UP \| HOLD 5s` | 双手张开、掌心向上，保持 5 秒 | 双手追踪已经有效，系统等待启动手势。双手张开且掌心向上，连续保持 5 秒；任一只手丢失或姿势中断都会暂停或重置计时。 |
 | 2 | `STARTING` | 正在进行启动倒计时 | 启动手势已经被识别。继续保持双手张开、掌心向上，直到倒计时结束。 |
-| 3 | `ACTIVE \| TWO FISTS: HOLD 3s TO PAUSE` | 遥操已接管；双手握拳 3 秒可暂停 | 此状态允许正常实时跟随；可恢复限制和低速恢复阶段还有各自受限的跟随行为。需要暂停时双手握拳并连续保持 3 秒。 |
+| 3 | `ACTIVE \| TWO FISTS: HOLD 3s TO PAUSE` | 遥操已接管；双手握拳 3 秒可暂停 | 只有此状态允许手臂和手指跟随 WebXR。正常完成任务动作；需要暂停时双手握拳并连续保持 3 秒。 |
 | 4 | `STOPPING` | 正在进行暂停倒计时 | 双手握拳暂停手势已经被识别。继续握拳直到倒计时结束；这只会进入暂停保持，不是完全退出。 |
 | 5 | `RELEASE GESTURE TO RE-ARM` | 释放刚才的手势，解除防重复触发保护 | 启动或暂停手势刚刚触发。完全离开刚才的掌心向上或握拳姿势，并连续保持释放状态 1 秒。追踪丢失不算释放。 |
 | 6 | `SAFETY COOLDOWN` | 防误触冷却中 | 一次手势命令触发后进入冷却期。等待倒计时结束，不要反复做命令手势。 |
@@ -30,7 +58,7 @@
 | 14 | `RELEASE BOTH PINCHES` | 释放双手捏合手势 | 完全离开双手 pinch，并连续保持释放状态 1 秒，随后进入握拳最终确认。 |
 | 15 | `TWO FISTS: CONFIRM FULL EXIT` | 双手握拳，确认完全退出 | 双手握拳并保持 3 秒才会确认退出。确认后机器人执行 `当前保持姿态 -> L -> T_BENT -> T -> HOME`，最后切换到安全模式。 |
 | 16 | `SAFETY HOLD \| CHECK TERMINAL` | 不可通过手势恢复的安全保持，请检查终端 | 桥接检测到不在手势恢复白名单内的硬故障，已关闭 WebXR 跟随并请求适配器保持。反馈丢失、控制模式失败、发布者冲突等故障仍锁存，必须检查终端，不能用手势强行移动。 |
-| 17 | `SAFETY LIMIT \| MOVE HANDS BACK \| FISTS: PAUSE`，末尾附简短原因 | 触发可恢复安全限制；退回双手，或握拳进入暂停 | 机器人手臂保持真实反馈位置；有效追踪时手指可继续跟随，系统继续后台试算。原因后缀见下表。此状态不显示秒数。 |
+| 17 | `SAFETY LIMIT \| MOVE HANDS BACK \| FISTS: PAUSE`，末尾附简短原因 | 触发可恢复安全限制；退回双手，或握拳进入暂停 | 机器人手臂保持真实反馈位置，但手指继续跟随实时人手，系统继续后台试算。持续跟随误差也进入这一软限制并显示 `ARM LAG`。其他原因可能是 `JOINT LIMIT`、`IK JUMP`、`IK STALE`、`WORKSPACE LIMIT`、`IK UNSTABLE` 或 `IK DISCONTINUITY`。此状态不显示秒数。 |
 | 18 | `SAFE TARGET \| STARTING SLOW RECOVERY` | 已找到安全目标，正在启动低速恢复 | 当前目标仍按首次 L 型锚点计算。系统累计 5 个新的连续安全报告后直接切入低速动态跟随；不显示倒计时，也不要求操作者保持静止。条件失效立即回到 code 17。 |
 | 19 | `TWO FISTS: ABORT RECOVERY` | 双手握拳，主动放弃自动恢复 | LIMIT 或低速恢复过程中检测到双手握拳。继续保持 3 秒会进入普通 `PAUSED`；提前松开会取消退出暂停，并重新寻找安全手位。 |
 | 20 | `RECOVERING SLOWLY \| ERROR x.x deg` | 正在动态低速跟随，显示当前最大关节误差 | 系统从实测关节位置使用 `5°/s`、`10°/s²` 恢复档，持续追赶按首次 L 型锚点计算的实时安全目标，手指继续实时跟随。这里显示的是实时误差，不是完成时间，因此不显示倒计时；操作者可以继续移动。目标越限、被工作空间投影或追踪失效时会立即回到 code 17 并保持，但不会改变锚点。试验版本已停用原来的 `20°` 目标领先拒绝；实际下发命令通过 `12°` 反馈背压避免接触时越积越远。 |
@@ -41,25 +69,7 @@
 | 25 | `CHECKING FAULT RECOVERY SAFETY` | 正在执行故障恢复预检 | 系统检查真实反馈、关节安全包络、唯一命令发布者、适配器保持状态和手臂模式；任一条件失败都会重新进入锁存 Safety Hold。 |
 | 26 | `MATCH ROBOT T_BENT POSE \| CALIBRATION IN` | 与机器人 T_BENT 姿势对齐，标定即将开始 | 仅用于 `AUTO_MOTION_TIMEOUT` 的手势恢复。机器人已低速退回 T_BENT；操作者模仿当前机器人 T_BENT，双手张开并保持稳定，准备倒计时结束后在该姿势建立本次标定锚点。 |
 
-浏览器 DOM HUD 的 0–16 使用中文：依次为“正在等待双手追踪”“准备启动，双手张开、掌心向上保持 5 秒”“启动控制”“控制中，双手握拳保持 3 秒可暂停”“结束控制”“请松开手势，防止重复触发”“防误触冷却”“追踪不稳定，计时已暂停”“保持自然中立位，正在标定”“机器人正在执行安全对齐动作，请勿靠近”“请与机器人 L 型姿势对齐并保持不动”“正在检查 IK 接管连续性”“已暂停并保持，掌心向上 5 秒重新对齐；双手捏合 2 秒完全结束”“继续捏合以请求完全结束”“请松开捏合手势”“双手握拳确认完全结束”“安全保护已触发，机器人保持当前位置，请在终端检查故障”。17–26 使用上表的英文；两种显示都可能附加倒计时、原因或误差。
-
-code 17 的原因后缀如下：
-
-| 后缀 | 含义 |
-| --- | --- |
-| `TRACKING` | 追踪不可用或不稳定 |
-| `INPUT JUMP` | WebXR 输入跳变 |
-| `JOINT LIMIT` | IK 目标超出关节安全范围 |
-| `IK JUMP` | 连续 IK 候选跳变 |
-| `IK STALE` | IK 目标过期 |
-| `WORKSPACE LIMIT` | 工作空间边界限制 |
-| `IK UNSTABLE` | IK 候选尚不稳定 |
-| `IK DISCONTINUITY` | IK 候选不连续 |
-| `FEEDBACK` | 关节反馈异常 |
-| `ARM LAG` | 手臂跟随误差持续过大 |
-| `JOINT BUFFER` | 反馈进入软限位缓冲区 |
-
-只有确实处于连续保持窗口的状态才会在文字后附加剩余秒数；寻找安全解、检查
+只有确实处于连续保持窗口的状态才会在英文文字后附加剩余秒数；寻找安全解、检查
 IK 连续性和机器人低速移动本身不显示倒计时。HUD 颜色含义如下：绿色表示已进入遥操，
 蓝色表示对齐、标定或接管检查，黄色表示需要操作员确认或正在自动运动，红色表示追踪
 异常、最终退出确认或硬安全故障。橙黄色的可恢复安全限制表示机器人已停止，但仍允许
@@ -194,10 +204,13 @@ SAFETY HOLD（23）
 
 ## 5. 安全状态检查方法
 
-先读取桥接状态：
+按启动模式选择对应的桥接节点路径，再读取状态。
 
 ```bash
-rostopic echo -n 1 /quest_webxr_kuavo_bridge/status
+# 仿真
+BRIDGE_NODE=/quest_webxr_kuavo_bridge
+# 真机使用 BRIDGE_NODE=/quest_webxr_real/quest_webxr_kuavo_bridge
+rostopic echo -n 1 "$BRIDGE_NODE/status"
 ```
 
 重点查看：
@@ -257,10 +270,10 @@ rostopic echo -n 1 /quest_webxr_kuavo_bridge/status
 
 ```bash
 # 重新走 T -> T_BENT -> L 启动路径
-rosservice call /quest_webxr_kuavo_bridge/set_enabled "data: true"
+rosservice call "$BRIDGE_NODE/set_enabled" "data: true"
 
 # 请求回到 L 型并重新标定
-rosservice call /quest_webxr_kuavo_bridge/recalibrate
+rosservice call "$BRIDGE_NODE/recalibrate"
 ```
 
 这些服务不是机器人急停复位，也不能消除机械碰撞、底层控制器故障或硬件报警。若原因

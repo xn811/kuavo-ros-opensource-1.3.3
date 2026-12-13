@@ -21,6 +21,7 @@ from quest_webxr_bridge.arm_safety import (
     feedback_bounded_target, max_abs_joint_error,
 )
 from quest_webxr_bridge.recording_contract import ARM_JOINT_NAMES
+from quest_webxr_bridge.teleop_policy import selected_sides, merge_teleop_joints
 
 
 def _vector_param(name, default, size=14):
@@ -37,6 +38,25 @@ class ControlContractAdapter:
 
     def __init__(self):
         self._lock = threading.RLock()
+        self.teleop_side = rospy.get_param("~teleop_side", "both")
+        selected_sides(self.teleop_side)
+        self._enable_thumb_swing = bool(rospy.get_param("~enable_thumb_swing", True))
+        self._thumb_swing_channel = 1 if bool(rospy.get_param("~thumb_swap", False)) else 0
+        self._teleop_reference = None
+        self._neutral_hand = _vector_param("~neutral_hand_position", [0] * 6, size=6)
+        if np.any(self._neutral_hand < 0) or np.any(self._neutral_hand > 100):
+            raise ValueError("neutral_hand_position must stay inside [0, 100]")
+        self._neutral_hand = np.rint(self._neutral_hand).astype(int).tolist()
+        self._real_motion_locked = bool(
+            rospy.get_param("~require_explicit_motion_arm", False) and not (
+                rospy.get_param("~allow_real_motion", False) and
+                rospy.get_param("~real_pose_reviewed", False)
+            )
+        )
+        self._real_arm_output_guard = None
+        if bool(rospy.get_param("~guard_idle_downstream_ik", False)):
+            from quest_webxr_bridge.real_arm_output_guard import RealArmOutputGuard
+            self._real_arm_output_guard = RealArmOutputGuard()
         self._mode = "off"
         self._requested_mode = "off"
         self._fault = None
@@ -202,7 +222,7 @@ class ControlContractAdapter:
         self._timer = rospy.Timer(rospy.Duration(1.0 / rate), self._tick)
         self._status_timer = rospy.Timer(rospy.Duration(0.2), self._publish_status)
 
-    def _valid_joint_state(self, message, source):
+    def _valid_joint_state(self, message, source, ik=False):
         if (tuple(message.name) != ARM_JOINT_NAMES or
                 len(message.position) != len(ARM_JOINT_NAMES)):
             rospy.logerr_throttle(
@@ -214,6 +234,8 @@ class ControlContractAdapter:
             rospy.logerr_throttle(2.0, "%s contains non-finite values", source)
             return None
         try:
+            if ik:
+                position = merge_teleop_joints(position, self._teleop_reference, self.teleop_side)
             return self._limiter.validate(position)
         except ValueError as error:
             rospy.logerr_throttle(2.0, "%s rejected: %s", source, error)
@@ -244,6 +266,7 @@ class ControlContractAdapter:
                 self._ik_target_time = 0.0
                 self._ik_target_delta = None
             if mode == "off":
+                self._teleop_reference = None
                 self._mode = "off"
                 self._hold_target = None
                 self._fault = None
@@ -253,9 +276,15 @@ class ControlContractAdapter:
         if target is not None:
             with self._lock:
                 self._auto_target = target.copy()
+                # A new automatic path owns both arms. Capture a new reference
+                # only after it has finished and the adapter enters HOLD.
+                self._teleop_reference = None
 
     def _arm_callback(self, message):
-        target = self._valid_joint_state(message, "WebXR IK arm output")
+        with self._lock:
+            if self.teleop_side != "both" and self._teleop_reference is None:
+                return
+            target = self._valid_joint_state(message, "WebXR IK arm output", ik=True)
         if target is None:
             with self._lock:
                 self._fault = "IK_TARGET_OUTSIDE_SAFE_ENVELOPE"
@@ -308,6 +337,14 @@ class ControlContractAdapter:
             self._latest_hand = (
                 list(message.left_hand_position), list(message.right_hand_position)
             )
+            if self.teleop_side == "left":
+                self._latest_hand = (self._latest_hand[0], self._neutral_hand[:])
+            elif self.teleop_side == "right":
+                self._latest_hand = (self._neutral_hand[:], self._latest_hand[1])
+            if not self._enable_thumb_swing:
+                # Include inactive-hand neutral commands in the same restriction.
+                for command in self._latest_hand:
+                    command[self._thumb_swing_channel] = 0
             self._latest_hand_time = time.monotonic()
 
     def _hand_follow_callback(self, message):
@@ -335,6 +372,11 @@ class ControlContractAdapter:
         if self._feedback is None or now - self._feedback_time > self._feedback_timeout:
             self._fault = "FEEDBACK_STALE"
             return False
+        if (self.teleop_side != "both" and
+                self._requested_mode in ("ik", "recovery") and
+                self._teleop_reference is None):
+            self._fault = "TELEOP_REFERENCE_NOT_READY"
+            return False
         try:
             self._limiter.seed(
                 self._feedback, tolerance=self._hard_feedback_tolerance
@@ -342,6 +384,10 @@ class ControlContractAdapter:
         except ValueError:
             self._fault = "FEEDBACK_OUTSIDE_HARD_LIMITS"
             return False
+        if self._mode == "auto" and self._requested_mode == "hold":
+            self._teleop_reference = np.clip(
+                self._feedback, self._limiter.lower, self._limiter.upper
+            ).copy()
         self._mode = self._requested_mode
         feedback_inside_safe = bool(
             np.all(
@@ -382,6 +428,14 @@ class ControlContractAdapter:
     def _tick(self, event):
         now = time.monotonic()
         with self._lock:
+            if self._real_motion_locked:
+                self._fault = "REAL_MOTION_LOCKED"
+                return
+            if self._real_arm_output_guard is not None:
+                reason = self._real_arm_output_guard.block_reason()
+                if reason:
+                    self._fault = "REAL_ARM_OUTPUT_GUARD: " + reason
+                    return
             if not self._enter_requested_mode(now) or self._mode == "off":
                 self._last_tick = now
                 return
@@ -575,6 +629,9 @@ class ControlContractAdapter:
                     np.maximum(self._feedback - self._limiter.upper, 0.0),
                 )))
             payload = {
+                "teleop_side": self.teleop_side,
+                "enable_thumb_swing": self._enable_thumb_swing,
+                "teleop_reference_ready": self._teleop_reference is not None,
                 "mode": self._mode,
                 "requested_mode": self._requested_mode,
                 "fault": self._fault,

@@ -1,25 +1,41 @@
 import asyncio
 import contextlib
 import json
+import logging
 import signal
 import time
-from multiprocessing import Array, Process, Value
+from multiprocessing import Array, Process, Value, RLock
 from pathlib import Path
 
 import numpy as np
 
 from quest_webxr_bridge.gesture_control import RECOVERY_DETAIL_TEXT
+from quest_webxr_bridge.head_camera import (
+    CAMERA_TIMEOUT, PANEL_CENTER_Y, PANEL_DISTANCE, panel_layout,
+    validate_camera_settings,
+)
+from quest_webxr_bridge.teleop_policy import selected_sides
 
 
 class WebXRHandServer:
     """Small Vuer server exposing Quest WebXR hand matrices to a ROS process."""
 
-    def __init__(self, host, port, cert_file, key_file, fps=60):
+    def __init__(self, host, port, cert_file, key_file, fps=60, teleop_side="both",
+                 head_camera=None, head_camera_view_ratio=0.67, head_camera_fps=20):
+        self.teleop_side = teleop_side
+        self.sides = selected_sides(teleop_side)
+        self.sample_lock = RLock()
         self.host = host
         self.port = int(port)
         self.cert_file = cert_file
         self.key_file = key_file
         self.fps = int(fps)
+        self.head_camera = head_camera
+        self.head_camera_view_ratio = float(head_camera_view_ratio)
+        self.head_camera_fps = float(head_camera_fps)
+        if head_camera is not None:
+            validate_camera_settings(self.head_camera_view_ratio, self.head_camera_fps)
+        self.view_half_tangents = Array("d", [1.0, 1.0], lock=True)
         self.left_hand = Array("d", 16, lock=True)
         self.right_hand = Array("d", 16, lock=True)
         self.left_landmarks = Array("d", 75, lock=True)
@@ -70,8 +86,121 @@ class WebXRHandServer:
             return left_hand, right_hand, left_points, right_points
         raise KeyError("unsupported HAND_MOVE payload")
 
+    def store_hands(self, value, direct=False, timestamp=None):
+        """Accept selected sides independently; absent/bad data never refreshes age."""
+        now = time.monotonic() if timestamp is None else float(timestamp)
+        accepted = False
+        with self.sample_lock:
+            for side in self.sides:
+                try:
+                    if direct:
+                        if side not in value:
+                            continue
+                        hand, points = self._parse_side(value[side], side)
+                    elif side + "Hand" in value:
+                        hand = np.asarray(value[side + "Hand"], dtype=float).reshape(16)
+                        points = np.asarray(value[side + "Landmarks"], dtype=float).reshape(75)
+                    else:
+                        if value.get(side) is None:
+                            continue
+                        hand, points = self._parse_side(value[side], side)
+                    if not all(np.all(np.isfinite(item)) for item in (hand, points)):
+                        raise ValueError("non-finite hand data")
+                    getattr(self, side + "_hand")[:] = hand
+                    getattr(self, side + "_landmarks")[:] = points
+                    getattr(self, side + "_last_update").value = now
+                    accepted = True
+                except (KeyError, TypeError, ValueError):
+                    self.parse_errors.value += 1
+            if accepted:
+                self.last_update.value = min(
+                    getattr(self, side + "_last_update").value for side in self.sides
+                )
+                self.tracking_source.value = 1 if direct else 2
+                if direct:
+                    self.direct_last_update.value = now
+        return accepted
+
+    def store_view_half_tangents(self, values):
+        """Bad preview metadata must never invalidate hand/head tracking."""
+        try:
+            values = np.asarray(values, dtype=float)
+            if values.shape != (2,) or not np.all(np.isfinite(values)):
+                return False
+            if np.any(values < 0.1) or np.any(values > 10.0):
+                return False
+            self.view_half_tangents[:] = values
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def camera_layout(self):
+        _, _, width, height = self.head_camera.metadata()
+        aspect = float(width) / height if width and height else 4.0 / 3.0
+        height, hud_y = panel_layout(
+            aspect, self.head_camera_view_ratio, self.view_half_tangents[:],
+        )
+        return aspect, height, hud_y
+
+    def _head_relative_position(self, offset):
+        head = np.asarray(self.head[:], dtype=float).reshape(4, 4, order="F")
+        if self.head_last_update.value > 0.0 and np.all(np.isfinite(head)):
+            return (head[:3, 3] + head[:3, :3] @ np.asarray(offset)).tolist()
+        return [offset[0], 1.27 + offset[1], offset[2]]
+
+    async def _stream_head_camera(self, session):
+        from vuer.schemas import Billboard, ImageBackground, Text
+
+        last_sequence = 0
+        visible = False
+        notice_visible = False
+        while True:
+            sequence, received_at, _, _ = self.head_camera.metadata()
+            fresh = sequence > 0 and 0.0 <= time.monotonic() - received_at <= CAMERA_TIMEOUT
+            if fresh:
+                frame = self.head_camera.read(after_sequence=last_sequence)
+                if frame is not None:
+                    aspect = float(frame.width) / frame.height
+                    height, _ = panel_layout(
+                        aspect, self.head_camera_view_ratio, self.view_half_tangents[:],
+                    )
+                    session.upsert(ImageBackground(
+                        src=frame.data, key="kuavo-head-camera-video", geometry="plane",
+                        aspect=aspect, height=height, distanceToCamera=PANEL_DISTANCE,
+                        position=[0.0, PANEL_CENTER_Y, 0.0], fixed=False,
+                        interpolate=True, material={"toneMapped": False},
+                    ), to="bgChildren")
+                    last_sequence = frame.sequence
+                    visible = True
+                    if notice_visible:
+                        session.remove @ "kuavo-head-camera-status"
+                        notice_visible = False
+            else:
+                if visible:
+                    session.remove @ "kuavo-head-camera-video"
+                    visible = False
+                label = "HEAD CAMERA DISCONNECTED" if sequence else "WAITING FOR HEAD CAMERA"
+                session.upsert @ Billboard(
+                    Text(label, color="#ffca58", fontSize=0.045,
+                         anchorX="center", anchorY="middle", outlineWidth="5%",
+                         outlineColor="black"),
+                    key="kuavo-head-camera-status",
+                    position=self._head_relative_position([0.0, PANEL_CENTER_Y, -PANEL_DISTANCE]),
+                )
+                notice_visible = True
+            await asyncio.sleep(1.0 / self.head_camera_fps)
+
     def _run(self):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+
+        # A ROS thread can hold the rotating log's buffered I/O lock at fork.
+        # Give aiohttp its own stderr stream before it handles any requests.
+        http_logger = logging.getLogger("aiohttp")
+        http_logger.propagate = False
+        stderr = open(2, "w", encoding="utf-8", errors="backslashreplace",
+                      closefd=False)
+        http_logger.addHandler(logging.StreamHandler(stderr))
+
         from vuer import Vuer
         from vuer.schemas import Billboard, DefaultScene, Hands, Text
         from aiohttp import WSMsgType, web
@@ -98,7 +227,7 @@ class WebXRHandServer:
             index_path = Path(app.client_root) / "index.html"
             html = index_path.read_text(encoding="utf-8")
             html = html.replace(
-                "<head>", '<head><script src="/teleop_head_pose.js?v=5"></script>', 1
+                "<head>", '<head><script src="/teleop_head_pose.js?v=7"></script>', 1
             )
             return web.Response(text=html, content_type="text/html",
                                 headers={"Cache-Control": "no-store"})
@@ -116,6 +245,8 @@ class WebXRHandServer:
                 while not websocket.closed:
                     payload = {
                         "type": "HUD_STATUS",
+                        "teleop_side": self.teleop_side,
+                        "head_camera_enabled": self.head_camera is not None,
                         "code": int(self.hud_code.value),
                         "remaining": float(self.hud_remaining.value),
                         "progress": float(self.hud_progress.value),
@@ -155,33 +286,9 @@ class WebXRHandServer:
                             payload.get("input_source_mask", 0)
                         )
 
-                        # Follow controller-to-hand transitions directly from
-                        # the active XRSession. This is a fallback for Vuer
-                        # releases that keep stale hand sources in HAND_MOVE.
-                        update_time = time.monotonic()
-                        direct_sides = 0
-                        for side in ("left", "right"):
-                            if side not in payload:
-                                continue
-                            hand, points = self._parse_side(payload[side], side)
-                            if not all(np.all(np.isfinite(item))
-                                       for item in (hand, points)):
-                                raise ValueError(
-                                    "non-finite direct WebXR {} hand data".format(side)
-                                )
-                            getattr(self, "{}_hand".format(side))[:] = hand
-                            getattr(self, "{}_landmarks".format(side))[:] = points
-                            getattr(self, "{}_last_update".format(side)).value = update_time
-                            direct_sides += 1
-                        if direct_sides:
-                            self.direct_last_update.value = update_time
-                            self.tracking_source.value = 1
-                        side_times = (
-                            float(self.left_last_update.value),
-                            float(self.right_last_update.value),
-                        )
-                        if all(value > 0.0 for value in side_times):
-                            self.last_update.value = min(side_times)
+                        if self.head_camera is not None and "view_half_tangents" in payload:
+                            self.store_view_half_tangents(payload["view_half_tangents"])
+                        self.store_hands(payload, direct=True)
                     except (TypeError, ValueError, json.JSONDecodeError):
                         self.parse_errors.value += 1
             finally:
@@ -207,36 +314,7 @@ class WebXRHandServer:
             value = event.value
             if not isinstance(value, dict):
                 return
-            # Vuer 0.0.67 emits HAND_MOVE while controllers are active, using
-            # None/ExtType placeholders for absent hands. This is an expected
-            # input mode rather than a malformed tracking frame.
-            if not all(key in value for key in ("left", "right")):
-                if not all(key in value for key in (
-                        "leftHand", "rightHand", "leftLandmarks", "rightLandmarks")):
-                    return
-            raw_hands = (
-                (value.get("leftHand"), value.get("rightHand"))
-                if "leftHand" in value else
-                (value.get("left"), value.get("right"))
-            )
-            if any(raw is None or raw.__class__.__name__ == "ExtType"
-                   for raw in raw_hands):
-                return
-            try:
-                left, right, left_points, right_points = self.parse_payload(value)
-                if not all(np.all(np.isfinite(item)) for item in (left, right, left_points, right_points)):
-                    raise ValueError("non-finite WebXR hand data")
-                self.left_hand[:] = left
-                self.right_hand[:] = right
-                self.left_landmarks[:] = left_points
-                self.right_landmarks[:] = right_points
-                update_time = time.monotonic()
-                self.left_last_update.value = update_time
-                self.right_last_update.value = update_time
-                self.last_update.value = update_time
-                self.tracking_source.value = 2
-            except (KeyError, TypeError, ValueError):
-                self.parse_errors.value += 1
+            self.store_hands(value)
 
         @app.spawn(start=False)
         async def main(session):
@@ -273,37 +351,55 @@ class WebXRHandServer:
                 25: ("CHECKING FAULT RECOVERY SAFETY", "#ffca58"),
                 26: ("MATCH ROBOT T_BENT POSE  |  CALIBRATION IN", "#54c7ff"),
             }
-            while True:
-                code = int(self.hud_code.value)
-                label, color = labels.get(code, labels[0])
-                detail = RECOVERY_DETAIL_TEXT.get(
-                    int(self.hud_detail.value), ""
-                )
-                if code == 17 and detail:
-                    label = "{}  |  {}".format(label, detail)
-                if (code == 20 and np.isfinite(self.hud_metric.value) and
-                        self.hud_metric.value >= 0.0):
-                    label = "{}  |  ERROR {:.1f} deg".format(
-                        label, self.hud_metric.value
+            if self.teleop_side != "both":
+                side = self.teleop_side.upper()
+                labels.update({
+                    0: (side + " HAND TRACKING REQUIRED", "white"),
+                    1: (side + " OPEN HAND + PALM UP | HOLD 5s", "white"),
+                    3: (side + " ACTIVE | SIX: HOLD STILL 3s TO PAUSE", "#54ff8a"),
+                    13: (side + " PINCH: REQUEST FULL EXIT", "#ffca58"),
+                    14: (side + " RELEASE PINCH", "#ffca58"),
+                    15: (side + " SIX: HOLD STILL TO CONFIRM EXIT", "#ff6b6b"),
+                    17: (side + " SAFETY LIMIT | SIX: PAUSE", "#ffca58"),
+                    19: (side + " SIX: HOLD STILL TO ABORT RECOVERY", "#ff6b6b"),
+                    27: (side + " SIX: HOLD STILL TO PAUSE | RELEASE TO CANCEL", "#ffca58"),
+                })
+            camera_task = (asyncio.create_task(self._stream_head_camera(session))
+                           if self.head_camera is not None else None)
+            try:
+                while session.CURRENT_WS_ID in session.vuer.ws:
+                    code = int(self.hud_code.value)
+                    label, color = labels.get(code, labels[0])
+                    if self.teleop_side != "both":
+                        label = "[{}] {}".format(self.teleop_side.upper(), label)
+                    detail = RECOVERY_DETAIL_TEXT.get(
+                        int(self.hud_detail.value), ""
                     )
-                if self.hud_show_timer.value:
-                    label = "{}  {:.1f}s".format(label, self.hud_remaining.value)
-                head = np.asarray(self.head[:], dtype=float).reshape(4, 4, order="F")
-                if self.head_last_update.value > 0.0 and np.all(np.isfinite(head)):
-                    # Keep the 3D fallback panel one metre in front of the HMD.
-                    position = head[:3, 3] + head[:3, :3] @ np.array([0.0, 0.18, -1.0])
-                    position = position.tolist()
-                else:
-                    position = [0.0, 1.45, -1.0]
-                session.upsert @ Billboard(
-                    Text(
-                        label, key="kuavo-gesture-hud-text", color=color,
-                        fontSize=0.055, anchorX="center", anchorY="middle",
-                        outlineWidth="5%", outlineColor="black",
-                    ),
-                    key="kuavo-gesture-hud-3d", position=position,
-                )
-                await asyncio.sleep(0.1)
+                    if code == 17 and detail:
+                        label = "{}  |  {}".format(label, detail)
+                    if (code == 20 and np.isfinite(self.hud_metric.value) and
+                            self.hud_metric.value >= 0.0):
+                        label = "{}  |  ERROR {:.1f} deg".format(
+                            label, self.hud_metric.value
+                        )
+                    if self.hud_show_timer.value:
+                        label = "{}  {:.1f}s".format(label, self.hud_remaining.value)
+                    hud_y = self.camera_layout()[2] if camera_task is not None else 0.18
+                    position = self._head_relative_position([0.0, hud_y, -1.0])
+                    session.upsert @ Billboard(
+                        Text(
+                            label, key="kuavo-gesture-hud-text", color=color,
+                            fontSize=0.055, anchorX="center", anchorY="middle",
+                            outlineWidth="5%", outlineColor="black",
+                        ),
+                        key="kuavo-gesture-hud-3d", position=position,
+                    )
+                    await asyncio.sleep(0.1)
+            finally:
+                if camera_task is not None:
+                    camera_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await camera_task
 
         app.run()
 
@@ -351,11 +447,17 @@ class WebXRHandServer:
         self.hud_metric.value = float(metric)
 
     def sample(self):
+        with self.sample_lock:
+            return self._sample_locked()
+
+    def _sample_locked(self):
         timestamp = float(self.last_update.value)
         if timestamp <= 0.0:
             return None
         return {
             "timestamp": timestamp,
+            "hand_timestamps": {side: float(getattr(self, side + "_last_update").value)
+                                for side in self.sides},
             "left_hand": np.asarray(self.left_hand[:], dtype=float).reshape(4, 4, order="F"),
             "right_hand": np.asarray(self.right_hand[:], dtype=float).reshape(4, 4, order="F"),
             "left_landmarks": np.asarray(self.left_landmarks[:], dtype=float).reshape(25, 3),

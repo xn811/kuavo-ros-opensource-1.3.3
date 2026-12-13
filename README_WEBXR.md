@@ -1,6 +1,13 @@
-# Kuavo v49 普通场景 WebXR 半身遥操
+# Kuavo v49 WebXR 半身遥操
 
-本说明用于 Kuavo ROS Noetic 工作区中的普通 v49 MuJoCo 半身场景。通过 Quest 浏览器手部追踪控制机器人，不包含相机数采或录包流程。咖啡杯场景在后续提交中另有说明。
+`quest_webxr_bridge` 在同一个 Kuavo ROS Noetic 工作区中支持普通 v49 MuJoCo 半身仿真和 v49 上半身真机遥操。两种模式使用同一个 ROS 包，各自加载对应的配置和标定姿态。
+
+| 模式 | 启动入口 | 说明 |
+| --- | --- | --- |
+| 普通 MuJoCo 仿真 | `quest_webxr_bridge.launch` | 按本页流程启动 |
+| v49 上半身真机 | `quest_webxr_real.launch` | [真机安装与联调](src/manipulation_nodes/quest_webxr_bridge/INSTALL_zh.md) |
+
+使用 Quest 3 头部相机预览和录包时，参见[相机预览](src/manipulation_nodes/quest_webxr_bridge/docs/head_camera_preview_zh.md)和[手模数采流程](src/manipulation_nodes/quest_webxr_bridge/docs/hand_tracking_data_collection_zh.md)。
 
 ## 使用前准备
 
@@ -94,6 +101,6 @@ rosnode list | grep -E 'quest_webxr_kuavo_bridge|quest_webxr_control_contract_ad
 
 详细提示、恢复条件与故障处理见 [HUD 说明](src/manipulation_nodes/quest_webxr_bridge/docs/headset_hud_zh.md)。
 
-## 真机限制
+## 真机启动
 
-当前启动预检对真机同样要求桥接终端 `ROBOT_VERSION=49` 和 `/only_half_up_body=true`。必须由现场人员确认机器人实际的半身控制配置、驱动、反馈、TF、服务和唯一命令源均适用；设置 ROS 参数本身不等于确认真机安全。配置中的跟随误差参数用于 MuJoCo 抓取试验，转移真机前需要重新审查。先完成仿真验证，保留原有保护并确保现场急停可用；此说明不构成真机验证。
+按[真机安装与联调说明](src/manipulation_nodes/quest_webxr_bridge/INSTALL_zh.md)准备 v49 上半身基础系统和桥接环境。首次联调保持 `allow_real_motion` 和 `real_pose_reviewed` 为 `false`。完成现场关节方向、反馈、限位、自动准备路径及控制源检查后，可使用[双手遥操与相机预览示例](src/manipulation_nodes/quest_webxr_bridge/docs/head_camera_preview_zh.md)。

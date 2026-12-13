@@ -1,10 +1,12 @@
-"""xteleop-style, two-hand gesture arming for the WebXR bridge.
+"""Selected-hand gesture arming and pause confirmation for the WebXR bridge.
 
 This module is deliberately ROS-free so the safety state machine can be unit
 tested without a robot or a Quest headset.
 """
 
 import numpy as np
+
+from .teleop_policy import selected_sides
 
 
 HUD_CODES = {
@@ -35,6 +37,7 @@ HUD_CODES = {
     "FAULT_RECOVERY_COUNTDOWN": 24,
     "FAULT_RECOVERY_PRECHECK": 25,
     "ALIGN_T_BENT_POSE": 26,
+    "PAUSE_CONFIRMING": 27,
 }
 
 
@@ -96,10 +99,75 @@ def thumb_index_pinch_score(points):
     return float(np.linalg.norm(points[4] - points[9]) / palm_size)
 
 
-def both_hands_pinching(points, threshold=0.20):
-    """Detect xteleop-style simultaneous thumb/index pinches."""
-    scores = [thumb_index_pinch_score(points[side]) for side in ("left", "right")]
+def both_hands_pinching(points, threshold=0.20, sides=("left", "right")):
+    """Detect simultaneous thumb/index pinches on the required hands."""
+    scores = [thumb_index_pinch_score(points[side]) for side in sides]
     return all(score is not None and score < float(threshold) for score in scores)
+
+
+def six_gesture(points, extended_ratio=0.82, folded_ratio=0.65,
+                thumb_spread=0.65):
+    """Shaka/Chinese six: straight thumb/pinky and curled middle three fingers.
+
+    Tip-to-base distance / articulated chain length separates extension from
+    flexion, independently of palm orientation or absolute hand size. Thumb
+    abduction is also required to reject an ordinary fist with a raised pinky.
+    """
+    points = np.asarray(points, dtype=float)
+    if points.shape != (25, 3) or not np.all(np.isfinite(points)):
+        return False
+    palm = float(np.linalg.norm(points[10] - points[0]))
+    if palm < 1e-6:
+        return False
+    ratios = []
+    for indices in ((1, 2, 3, 4), (5, 6, 7, 8, 9),
+                    (10, 11, 12, 13, 14), (15, 16, 17, 18, 19),
+                    (20, 21, 22, 23, 24)):
+        chain = points[list(indices)]
+        length = float(np.sum(np.linalg.norm(np.diff(chain, axis=0), axis=1)))
+        if length < palm * 0.2:
+            return False
+        ratios.append(float(np.linalg.norm(chain[-1] - chain[0]) / length))
+    return bool(
+        ratios[0] >= extended_ratio and ratios[4] >= extended_ratio
+        and all(ratio <= folded_ratio for ratio in ratios[1:4])
+        and np.linalg.norm(points[4] - points[5]) / palm >= thumb_spread
+    )
+
+
+class StationaryHold:
+    """Continuous tracked pose hold; compare to the first pose, not the last."""
+
+    def __init__(self, position_tolerance=0.025, rotation_tolerance=0.20):
+        self.position_tolerance = float(position_tolerance)
+        self.rotation_tolerance = float(rotation_tolerance)
+        if (not np.all(np.isfinite([self.position_tolerance, self.rotation_tolerance]))
+                or self.position_tolerance <= 0 or self.rotation_tolerance <= 0):
+            raise ValueError("gesture stillness tolerances must be positive")
+        self.reset()
+
+    def reset(self):
+        self.reference = None
+        self.since = None
+
+    def update(self, now, detected, wrist):
+        if not detected:
+            self.reset()
+            return None
+        wrist = np.asarray(wrist, dtype=float)
+        if wrist.shape != (4, 4) or not np.all(np.isfinite(wrist)):
+            self.reset()
+            return None
+        if self.reference is not None:
+            relative = self.reference[:3, :3].T @ wrist[:3, :3]
+            angle = np.arccos(np.clip((np.trace(relative) - 1.0) / 2.0, -1.0, 1.0))
+            if (np.linalg.norm(wrist[:3, 3] - self.reference[:3, 3]) >
+                    self.position_tolerance or angle > self.rotation_tolerance):
+                self.reset()
+        if self.reference is None:
+            self.reference = wrist.copy()
+            self.since = float(now)
+        return float(now) - self.since
 
 
 def valid_hand(wrist, points, hand_size_min=0.030, hand_size_max=0.35):
@@ -168,7 +236,19 @@ class GestureSafetyController:
         palm_up_dot=0.65,
         hand_size_min=0.030,
         hand_size_max=0.35,
+        teleop_side="both",
+        six_extended_ratio=0.82,
+        six_folded_ratio=0.65,
+        six_thumb_spread=0.65,
+        still_position=0.025,
+        still_rotation=0.20,
     ):
+        self.sides = selected_sides(teleop_side)
+        self.teleop_side = teleop_side
+        self.six_thresholds = (six_extended_ratio, six_folded_ratio, six_thumb_spread)
+        if not (0 < six_folded_ratio < six_extended_ratio <= 1 and six_thumb_spread > 0):
+            raise ValueError("invalid six gesture thresholds")
+        self.stop_stillness = StationaryHold(still_position, still_rotation)
         self.enabled = bool(enabled)
         self.start_hold = float(start_hold)
         self.stop_hold = float(stop_hold)
@@ -190,6 +270,7 @@ class GestureSafetyController:
         self.cooldown_until = 0.0
 
     def force_enabled(self, enabled, now):
+        self.stop_stillness.reset()
         self.enabled = bool(enabled)
         self.hold_kind = None
         self.hold_t0 = None
@@ -215,6 +296,12 @@ class GestureSafetyController:
         self._clear_hold()
 
     def tracking_invalid(self, now):
+        # Single-hand pause confirmation cannot span tracking loss.
+        if self.teleop_side != "both":
+            self.stop_stillness.reset()
+            self._clear_hold()
+            self.valid_count = 0
+            self.release_clear_t0 = None
         now = float(now)
         if self.invalid_since is None:
             self.invalid_since = now
@@ -234,22 +321,24 @@ class GestureSafetyController:
 
     def _gesture_flags(self, wrists, points, head):
         scores = {
-            side: hand_open_fist_score(points[side]) for side in ("left", "right")
+            side: hand_open_fist_score(points[side]) for side in self.sides
         }
         both_open = all(
             scores[side] is not None and scores[side] > self.open_ratio
-            for side in ("left", "right")
-        )
-        both_fist = all(
-            scores[side] is not None and scores[side] < self.fist_ratio
-            for side in ("left", "right")
+            for side in self.sides
         )
         both_palms_up = all(
             palm_up_score(wrists[side], side, head) is not None
             and palm_up_score(wrists[side], side, head) > self.palm_up_dot
-            for side in ("left", "right")
+            for side in self.sides
         )
-        return both_open and both_palms_up, both_fist
+        return both_open and both_palms_up, self.stop_pose(points)
+
+    def stop_pose(self, points):
+        if self.teleop_side == "both":
+            scores = [hand_open_fist_score(points[side]) for side in self.sides]
+            return all(score is not None and score < self.fist_ratio for score in scores)
+        return six_gesture(points[self.teleop_side], *self.six_thresholds)
 
     def update(self, now, wrists, points, fresh=True, head=None):
         """Return ``(event, hud)`` where event is ``start``, ``stop`` or None."""
@@ -265,7 +354,7 @@ class GestureSafetyController:
             valid_hand(
                 wrists[side], points[side], self.hand_size_min, self.hand_size_max
             )
-            for side in ("left", "right")
+            for side in self.sides
         )
         if not input_valid:
             if fresh:
@@ -283,6 +372,11 @@ class GestureSafetyController:
         self.invalid_since = None
 
         start_gesture, stop_gesture = self._gesture_flags(wrists, points, head)
+        stop_elapsed = None
+        if self.teleop_side != "both":
+            stop_elapsed = self.stop_stillness.update(
+                now, stop_gesture, wrists[self.teleop_side]
+            )
 
         # After either command, the triggering pose must be left continuously
         # before any future command can arm. Tracking loss never counts as a
@@ -322,10 +416,12 @@ class GestureSafetyController:
         if self.hold_kind != kind or self.hold_t0 is None:
             self.hold_kind = kind
             self.hold_t0 = now
+        if kind == "stop" and self.teleop_side != "both":
+            self.hold_t0 = now - stop_elapsed
         elapsed = max(0.0, now - self.hold_t0)
         remaining = max(0.0, hold_time - elapsed)
         state = "STOP_COUNTDOWN" if kind == "stop" else "START_COUNTDOWN"
-        if elapsed < hold_time:
+        if elapsed < hold_time or (self.teleop_side != "both" and not fresh):
             return None, self._hud(state, remaining, elapsed / max(hold_time, 1e-6))
 
         self.enabled = kind == "start"

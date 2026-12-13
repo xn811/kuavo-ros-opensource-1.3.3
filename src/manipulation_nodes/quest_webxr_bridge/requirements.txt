@@ -1,4 +1,5 @@
 numpy
+Pillow>=8.0
 # The Kuavo Noetic image uses Python 3.8. vuer 0.1.x currently resolves to
 # params-proto 3.3.0, whose runtime annotations require Python 3.9+.
 vuer==0.0.67

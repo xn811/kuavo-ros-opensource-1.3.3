@@ -22,6 +22,7 @@
     "pinky-finger-tip",
   ];
   let socket = null;
+  let headCameraEnabled = false;
   const sessionStates = new WeakMap();
 
   const hud = document.createElement("div");
@@ -61,10 +62,7 @@
     20: ["RECOVERING SLOWLY", "#54c7ff"],
     21: ["RECOVERING SLOWLY | STABLE", "#54c7ff"],
     22: ["PALMS UP | RETURN TO L", "#54c7ff"],
-    23: ["SAFETY HOLD | PALMS UP: RECOVER", "#ffca58"],
-    24: ["PALMS UP | SAFETY RECOVERY", "#54c7ff"],
-    25: ["CHECKING FAULT RECOVERY SAFETY", "#ffca58"],
-    26: ["MATCH ROBOT T_BENT POSE | CALIBRATION IN", "#54c7ff"],
+    27: ["暂停确认中", "#ffca58"],
   };
 
   const RECOVERY_DETAIL = {
@@ -75,8 +73,32 @@
   };
 
   function updateHud(payload) {
+    headCameraEnabled = Boolean(payload.head_camera_enabled);
+    hud.style.top = headCameraEnabled ? "2%" : "12%";
+    hud.style.fontSize = headCameraEnabled ? "18px" : "24px";
+    hud.style.padding = headCameraEnabled ? "10px 18px" : "18px 28px";
     const entry = HUD_TEXT[payload.code] || HUD_TEXT[0];
     let text = entry[0];
+    if (payload.teleop_side && payload.teleop_side !== "both") {
+      const side = payload.teleop_side === "right" ? "右手" : "左手";
+      const singleText = {
+        0: `正在等待${side}追踪…`,
+        1: `${side}张开、掌心向上保持 5 秒`,
+        3: `${side}控制中\n做“6”手势并静止保持 3 秒可暂停`,
+        8: `保持${side}和头显稳定，正在标定`,
+        10: `仅${side}对齐机器人对应侧 L 姿势并保持不动`,
+        12: `已暂停\n${side}掌心向上 5 秒回 L；捏合 2 秒请求退出`,
+        13: `保持${side}捏合以请求完全退出`,
+        14: `请释放${side}捏合手势`,
+        15: `${side}做“6”并静止保持 3 秒，确认完全退出`,
+        17: `安全保持 | ${side}回到安全位置 | “6”暂停`,
+        19: `${side}做“6”并静止保持 3 秒，中止恢复`,
+        22: `${side}掌心向上 | 确认双臂回 L`,
+        26: `仅${side}对齐机器人对应侧 T_BENT 姿势`,
+        27: `${side}暂停确认中\n保持“6”且手腕静止；松开取消`,
+      };
+      text = `[${side}模式] ${singleText[payload.code] || text}`;
+    }
     const detail = RECOVERY_DETAIL[Number(payload.detail || 0)] || "";
     if (payload.code === 17 && detail) text += ` | ${detail}`;
     const metric = Number(payload.metric);
@@ -155,6 +177,24 @@
       input_source_mask: 0,
     };
 
+    // Preview sizing only; never change the tracking reference space/pose.
+    // Use the common centered frustum so the panel fits in BOTH eye views.
+    if (headCameraEnabled && (timeMs < state.lastViewMs ||
+                              timeMs - state.lastViewMs >= 1000)) {
+      const halfTangents = Array.from(pose.views || [], (view) => {
+        const p = view.projectionMatrix;
+        return p && p.length === 16 ?
+          [(1 - Math.abs(p[8])) / p[0], (1 - Math.abs(p[9])) / p[5]] : null;
+      }).filter((value) => value && value.every((v) => Number.isFinite(v) && v > 0));
+      if (halfTangents.length) {
+        payload.view_half_tangents = [
+          Math.min(...halfTangents.map((v) => v[0])),
+          Math.min(...halfTangents.map((v) => v[1])),
+        ];
+        state.lastViewMs = timeMs;
+      }
+    }
+
     // The session may be entered with controllers and switch to hands later.
     // Read the live input-source list on every XR frame so the bridge follows
     // that transition even if Vuer's HAND_MOVE component keeps stale sources.
@@ -176,7 +216,7 @@
     if (state) {
       return state;
     }
-    state = { referenceSpace: null, lastSentMs: -Infinity };
+    state = { referenceSpace: null, lastSentMs: -Infinity, lastViewMs: -Infinity };
     sessionStates.set(session, state);
     connect();
     session.requestReferenceSpace("local-floor")

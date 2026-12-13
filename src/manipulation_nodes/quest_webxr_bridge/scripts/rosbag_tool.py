@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 
-DEFAULT_OUTPUT_DIR = "/root/kuavo_ws/.docker-runtime/records"
+DEFAULT_OUTPUT_DIR = "/root/kuavo_ws/records"
 DEFAULT_BAG_PREFIX = "vr_record"
 
 

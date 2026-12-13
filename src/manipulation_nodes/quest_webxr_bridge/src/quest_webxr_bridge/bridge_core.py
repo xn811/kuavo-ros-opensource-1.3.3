@@ -4,6 +4,7 @@ from typing import Dict, Optional
 import numpy as np
 
 from .math3d import limit_rotation_step, project_rotation
+from .teleop_policy import selected_sides
 
 
 def base_alignment_from_head(head, initial_mapping=None):
@@ -43,7 +44,9 @@ class PoseStabilityWindow:
     """Collect a stable multi-frame neutral pose before enabling robot output."""
 
     def __init__(self, hold_seconds=1.0, min_samples=30,
-                 max_position_spread=0.015, max_rotation_spread=0.12):
+                 max_position_spread=0.015, max_rotation_spread=0.12,
+                 teleop_side="both"):
+        self.sides = selected_sides(teleop_side)
         self.hold_seconds = float(hold_seconds)
         self.min_samples = int(min_samples)
         self.max_position_spread = float(max_position_spread)
@@ -68,11 +71,11 @@ class PoseStabilityWindow:
         sample = (
             timestamp,
             {side: np.asarray(wrists[side], dtype=float).reshape(4, 4).copy()
-             for side in ("left", "right")},
+             for side in self.sides},
             np.asarray(head, dtype=float).reshape(4, 4).copy(),
             None if landmarks is None else {
                 side: np.asarray(landmarks[side], dtype=float).reshape(25, 3).copy()
-                for side in ("left", "right")
+                for side in self.sides
             },
         )
         self._samples.append(sample)
@@ -86,7 +89,7 @@ class PoseStabilityWindow:
         if self.sample_count < self.min_samples or self.duration < self.hold_seconds * 0.95:
             return False
         for group in ([sample[2] for sample in self._samples],) + tuple(
-            [sample[1][side] for sample in self._samples] for side in ("left", "right")
+            [sample[1][side] for sample in self._samples] for side in self.sides
         ):
             mean_position = np.mean([pose[:3, 3] for pose in group], axis=0)
             mean_rotation = project_rotation(np.mean([pose[:3, :3] for pose in group], axis=0))
@@ -110,14 +113,14 @@ class PoseStabilityWindow:
             raise RuntimeError("calibration stability window is not ready")
         wrists = {
             side: self._average_pose([sample[1][side] for sample in self._samples])
-            for side in ("left", "right")
+            for side in self.sides
         }
         head = self._average_pose([sample[2] for sample in self._samples])
         landmarks = None
         if all(sample[3] is not None for sample in self._samples):
             landmarks = {
                 side: np.mean([sample[3][side] for sample in self._samples], axis=0)
-                for side in ("left", "right")
+                for side in self.sides
             }
         return wrists, head, landmarks
 
@@ -160,7 +163,9 @@ class ArmRetargeter:
         midline_margin=0.05,
         body_exclusion_front=0.18,
         body_exclusion_half_width=0.20,
+        teleop_side="both",
     ):
+        self.sides = selected_sides(teleop_side)
         self.position_scale = np.asarray(position_scale, dtype=float).reshape(3)
         self.axis_mapping = project_rotation(
             np.eye(3) if axis_mapping is None else axis_mapping
@@ -196,7 +201,7 @@ class ArmRetargeter:
 
     @property
     def calibrated(self):
-        return all(side in self._xr_reference for side in ("left", "right"))
+        return all(side in self._xr_reference for side in self.sides)
 
     @property
     def constraint_projection(self):
@@ -205,9 +210,9 @@ class ArmRetargeter:
 
     @property
     def max_constraint_projection(self):
-        if not all(side in self._constraint_projection for side in ("left", "right")):
+        if not all(side in self._constraint_projection for side in self.sides):
             return float("inf")
-        return max(self._constraint_projection.values())
+        return max(self._constraint_projection[side] for side in self.sides)
 
     def reset(self):
         self._xr_reference.clear()
@@ -247,7 +252,8 @@ class ArmRetargeter:
 
     def calibrate(self, xr_wrists, robot_poses, timestamp):
         for side in ("left", "right"):
-            xr = np.asarray(xr_wrists[side], dtype=float).reshape(4, 4)
+            xr = (np.asarray(xr_wrists[side], dtype=float).reshape(4, 4)
+                  if side in self.sides else np.eye(4))
             position, quaternion = robot_poses[side]
             robot = np.eye(4)
             robot[:3, 3] = np.asarray(position, dtype=float).reshape(3)
@@ -264,8 +270,8 @@ class ArmRetargeter:
         if not self.calibrated:
             raise RuntimeError("arm retargeter is not calibrated")
         dt = np.clip(float(timestamp) - float(self._last_timestamp), 1.0 / 240.0, 0.1)
-        targets = {}
-        for side in ("left", "right"):
+        targets = dict(self._last_target)
+        for side in self.sides:
             xr = np.asarray(xr_wrists[side], dtype=float).reshape(4, 4)
             previous_xr = self._last_xr_wrist[side]
             position_jump = float(np.linalg.norm(

@@ -1,3 +1,18 @@
+# Session selection: left/right/both; affects XR input, gestures and live output.
+# Automatic staging/realignment/exit always moves both arms.
+teleop_side: both
+# Optional color-camera panel in immersive WebXR (independent of enable_head).
+enable_head_camera: false
+head_camera_topic: /cam_h/color/image_raw/compressed
+head_camera_view_ratio: 0.67
+head_camera_fps: 20
+# Single-side pause/exit confirmation: thumb+pinky extended, middle three curled.
+six_extended_ratio: 0.82
+six_folded_ratio: 0.65
+six_thumb_spread: 0.65
+gesture_still_position_m: 0.025
+gesture_still_rotation_rad: 0.20
+
 enable_output: false
 enable_arm: true
 enable_hand: true
@@ -143,6 +158,9 @@ exit_fist_hold: 3.0
 # live thumb channels before publishing.  Dynamic mode makes both channels
 # follow WebXR; set it false to reproduce the reference bag's fixed aux=100.
 thumb_swap: true
+# false forces thumb swing to zero while keeping semantic MCP bend tracking.
+# This switch overrides the fixed-aux compatibility mode below when disabled.
+enable_thumb_swing: true
 thumb_aux_dynamic: true
 thumb_aux_value: 100
 # Closure range correction measured from WebXR rosbag data.  Each semantic
@@ -150,10 +168,10 @@ thumb_aux_value: 100
 # entry to 1.0 to restore that finger's original mapping.  Thumb CMC
 # abduction/opposition is intentionally not included and remains unchanged.
 finger_close_denominators:
-  thumb: 0.8
-  index: 0.8
+  thumb: 0.6
+  index: 0.76
   middle: 0.8
-  ring: 0.9
+  ring: 0.855
   pinky: 0.8
 # Neutral dexterous-hand command used during T/T_BENT/L realignment and the
 # L/T_BENT/T/HOME full-exit path.  This prevents the gesture that selected the

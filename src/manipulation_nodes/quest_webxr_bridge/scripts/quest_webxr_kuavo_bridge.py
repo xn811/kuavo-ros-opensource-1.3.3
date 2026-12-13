@@ -27,14 +27,16 @@ from quest_webxr_bridge.bridge_core import (
 )
 from quest_webxr_bridge.gesture_control import (
     GestureSafetyController, HUD_CODES, RECOVERY_DETAIL_CODES,
-    both_hands_pinching, hand_open_fist_score, palm_up_score, valid_hand,
+    both_hands_pinching, StationaryHold, valid_hand,
 )
 from quest_webxr_bridge.hand_retargeter import FingerRetargeter
+from quest_webxr_bridge.head_camera import HeadCameraSubscriber, LatestCompressedFrame
 from quest_webxr_bridge.math3d import (
     quaternion_xyzw, valid_transform, webxr_hand_frame, webxr_transform,
 )
 from quest_webxr_bridge.recording_contract import ARM_JOINT_NAMES
 from quest_webxr_bridge.webxr_server import WebXRHandServer
+from quest_webxr_bridge.teleop_policy import selected_sides
 
 
 def _vector_param(name, default, size):
@@ -53,6 +55,7 @@ class QuestWebXRKuavoBridge:
     CHECK_IK_HANDOFF = "CHECK_IK_HANDOFF"
     ACTIVE = "ACTIVE"
     PAUSED_HOLD = "PAUSED_HOLD"
+    PAUSE_CONFIRMING = "PAUSE_CONFIRMING"
     EXIT_CONFIRM_RELEASE = "EXIT_CONFIRM_RELEASE"
     EXIT_CONFIRM_PENDING = "EXIT_CONFIRM_PENDING"
     RECOVERABLE_SAFETY_HOLD = "RECOVERABLE_SAFETY_HOLD"
@@ -62,7 +65,16 @@ class QuestWebXRKuavoBridge:
 
     def __init__(self):
         self.lock = threading.RLock()
+        self.teleop_side = rospy.get_param("~teleop_side", "both")
+        self.sides = selected_sides(self.teleop_side)
         requested_enable = bool(rospy.get_param("~enable_output", False))
+        self.require_explicit_motion_arm = bool(
+            rospy.get_param("~require_explicit_motion_arm", False)
+        )
+        self.real_motion_armed = bool(
+            rospy.get_param("~allow_real_motion", False) and
+            rospy.get_param("~real_pose_reviewed", False)
+        )
         self.enabled = False
         self.state = (
             self.PRECHECK_AUTO_MOTION if requested_enable else self.WAITING_FOR_START
@@ -105,12 +117,17 @@ class QuestWebXRKuavoBridge:
         self.adapter_node = rospy.get_param(
             "~adapter_node", "/quest_webxr_control_contract_adapter"
         )
+        self.real_arm_output_guard = None
+        if bool(rospy.get_param("~guard_idle_downstream_ik", False)):
+            from quest_webxr_bridge.real_arm_output_guard import RealArmOutputGuard
+            self.real_arm_output_guard = RealArmOutputGuard()
 
         axis_mapping = _vector_param(
             "~axis_mapping", [1, 0, 0, 0, 1, 0, 0, 0, 1], 9
         ).reshape(3, 3)
         self.static_axis_mapping = axis_mapping.copy()
         self.arm_retargeter = ArmRetargeter(
+            teleop_side=self.teleop_side,
             position_scale=_vector_param("~position_scale", [1, 1, 1], 3),
             axis_mapping=axis_mapping,
             max_linear_speed=float(rospy.get_param("~max_linear_speed", 0.60)),
@@ -153,7 +170,9 @@ class QuestWebXRKuavoBridge:
             pitch_sign=float(rospy.get_param("~head_pitch_sign", 1.0)),
         )
         thumb_aux_dynamic = bool(rospy.get_param("~thumb_aux_dynamic", False))
+        self.enable_thumb_swing = bool(rospy.get_param("~enable_thumb_swing", True))
         self.finger_retargeter = FingerRetargeter(
+            enable_thumb_swing=self.enable_thumb_swing,
             thumb_swap=bool(rospy.get_param("~thumb_swap", False)),
             thumb_aux_value=(
                 None if thumb_aux_dynamic
@@ -170,6 +189,7 @@ class QuestWebXRKuavoBridge:
             raise ValueError("~neutral_hand_position must stay inside [0, 100]")
         self.neutral_hand_command = np.rint(neutral_hand).astype(np.uint8)
         self.calibration_window = PoseStabilityWindow(
+            teleop_side=self.teleop_side,
             hold_seconds=float(rospy.get_param("~calibration_hold", 1.0)),
             min_samples=int(rospy.get_param("~calibration_min_samples", 30)),
             max_position_spread=float(
@@ -188,6 +208,12 @@ class QuestWebXRKuavoBridge:
             rospy.get_param("~enable_gesture_control", True)
         )
         self.gesture = GestureSafetyController(
+            teleop_side=self.teleop_side,
+            six_extended_ratio=float(rospy.get_param("~six_extended_ratio", 0.82)),
+            six_folded_ratio=float(rospy.get_param("~six_folded_ratio", 0.65)),
+            six_thumb_spread=float(rospy.get_param("~six_thumb_spread", 0.65)),
+            still_position=float(rospy.get_param("~gesture_still_position_m", 0.025)),
+            still_rotation=float(rospy.get_param("~gesture_still_rotation_rad", 0.20)),
             enabled=False,
             start_hold=float(rospy.get_param("~gesture_start_hold", 5.0)),
             stop_hold=float(rospy.get_param("~gesture_stop_hold", 3.0)),
@@ -206,6 +232,10 @@ class QuestWebXRKuavoBridge:
         )
         self.exit_fist_hold = float(rospy.get_param("~exit_fist_hold", 3.0))
         self.exit_gesture_t0 = None
+        self.menu_stop_stillness = StationaryHold(
+            self.gesture.stop_stillness.position_tolerance,
+            self.gesture.stop_stillness.rotation_tolerance,
+        )
 
         self.safe_lower = _vector_param(
             "~pose_config/limits/preview_lower_deg",
@@ -302,12 +332,19 @@ class QuestWebXRKuavoBridge:
                     cert_file, key_file
                 )
             )
+        self.head_camera = (LatestCompressedFrame()
+                            if bool(rospy.get_param("~enable_head_camera", False)) else None)
+        self.head_camera_sub = None
         self.webxr = WebXRHandServer(
+            teleop_side=self.teleop_side,
             host=rospy.get_param("~host", "0.0.0.0"),
             port=int(rospy.get_param("~port", 8012)),
             cert_file=cert_file,
             key_file=key_file,
             fps=int(rospy.get_param("~webxr_fps", 60)),
+            head_camera=self.head_camera,
+            head_camera_view_ratio=float(rospy.get_param("~head_camera_view_ratio", 0.67)),
+            head_camera_fps=float(rospy.get_param("~head_camera_fps", 20)),
         )
 
         self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(2.0))
@@ -328,17 +365,9 @@ class QuestWebXRKuavoBridge:
             self.head_topic, robotHeadMotionData, queue_size=1, latch=True
         )
         self.status_pub = rospy.Publisher("~status", String, queue_size=1, latch=True)
-        self.feedback_sub = rospy.Subscriber(
-            "/sensors_data_raw", sensorsData, self._feedback_callback,
-            queue_size=1, tcp_nodelay=True,
-        )
-        self.adapter_status_sub = rospy.Subscriber(
-            "/quest_webxr/arm_adapter_status", String,
-            self._adapter_status_callback, queue_size=1,
-        )
-        self.enable_srv = rospy.Service("~set_enabled", SetBool, self._set_enabled)
-        self.calibrate_srv = rospy.Service("~recalibrate", Trigger, self._recalibrate)
-
+        # Subscriber callbacks may run during registration, especially when
+        # the adapter already has a latched status. Initialize all callback
+        # state first so early feedback is retained and counters exist.
         self.feedback = None
         self.feedback_time = 0.0
         self.adapter_status = {}
@@ -377,9 +406,28 @@ class QuestWebXRKuavoBridge:
 
         self._publish_adapter_mode("off")
         self._publish_hand_follow(False)
-        self._publish_startup_head()
+        if bool(rospy.get_param("~publish_startup_head", True)):
+            self._publish_startup_head()
+        self.feedback_sub = rospy.Subscriber(
+            "/sensors_data_raw", sensorsData, self._feedback_callback,
+            queue_size=1, tcp_nodelay=True,
+        )
+        self.adapter_status_sub = rospy.Subscriber(
+            "/quest_webxr/arm_adapter_status", String,
+            self._adapter_status_callback, queue_size=1,
+        )
         self.webxr.start()
         rospy.on_shutdown(self.webxr.close)
+        if self.head_camera is not None:
+            self.head_camera_sub = HeadCameraSubscriber(
+                self.head_camera,
+                rospy.get_param("~head_camera_topic", "/cam_h/color/image_raw/compressed"),
+                self.webxr.head_camera_fps,
+            )
+            rospy.on_shutdown(self.head_camera_sub.close)
+        # Expose services only after state and initial output mode are ready.
+        self.enable_srv = rospy.Service("~set_enabled", SetBool, self._set_enabled)
+        self.calibrate_srv = rospy.Service("~recalibrate", Trigger, self._recalibrate)
         update_hz = float(rospy.get_param("~publish_rate", 100.0))
         self.timer = rospy.Timer(rospy.Duration(1.0 / update_hz), self._tick)
         self._publish_status(self.state, force=True)
@@ -419,6 +467,8 @@ class QuestWebXRKuavoBridge:
 
     def _set_state(self, state):
         self.state = state
+        self.menu_stop_stillness.reset()
+        self.exit_gesture_t0 = None
         self.state_entered = time.monotonic()
         self._publish_hand_follow(state in (
             self.ACTIVE,
@@ -430,6 +480,14 @@ class QuestWebXRKuavoBridge:
     def _set_enabled(self, request):
         with self.lock:
             if request.data:
+                if self.require_explicit_motion_arm and not self.real_motion_armed:
+                    return SetBoolResponse(
+                        success=False,
+                        message=("real motion is locked; launch with "
+                                 "allow_real_motion:=true and "
+                                 "real_pose_reviewed:=true only after "
+                                 "on-robot pose review"),
+                    )
                 self.pending_start_kind = "start"
                 self._begin_precheck()
                 message = "guarded T -> T_BENT -> L startup requested"
@@ -441,6 +499,11 @@ class QuestWebXRKuavoBridge:
 
     def _recalibrate(self, _request):
         with self.lock:
+            if self.require_explicit_motion_arm and not self.real_motion_armed:
+                return TriggerResponse(
+                    success=False,
+                    message="real motion is locked until the pose review is approved",
+                )
             self.pending_start_kind = "realign"
             self._begin_precheck()
         return TriggerResponse(
@@ -471,6 +534,9 @@ class QuestWebXRKuavoBridge:
         return False
 
     def _active_arm_publishers(self):
+        if self.real_arm_output_guard is not None:
+            reason = self.real_arm_output_guard.block_reason()
+            return [reason] if reason else []
         try:
             result = rospy.get_master().getSystemState()
             # rosgraph.Master unwraps the XML-RPC status triplet, while some
@@ -506,6 +572,15 @@ class QuestWebXRKuavoBridge:
         )
 
     def _begin_precheck(self, state=None):
+        if self.require_explicit_motion_arm and not self.real_motion_armed:
+            rospy.logwarn_throttle(
+                5.0, "Real WebXR motion is locked; alignment request ignored"
+            )
+            self._set_state(
+                self.PAUSED_HOLD if self.pending_start_kind == "realign"
+                else self.WAITING_FOR_START
+            )
+            return
         self.enabled = False
         if state != self.FAULT_RECOVERY_PRECHECK:
             self.fault_recovery_source_reason = None
@@ -525,6 +600,9 @@ class QuestWebXRKuavoBridge:
         self._set_state(state or self.PRECHECK_AUTO_MOTION)
 
     def _process_precheck(self):
+        if self.require_explicit_motion_arm and not self.real_motion_armed:
+            self._set_state(self.WAITING_FOR_START)
+            return
         if os.environ.get("ROBOT_VERSION") != "49":
             self._fault("ROBOT_VERSION_MUST_BE_49")
             return
@@ -532,6 +610,11 @@ class QuestWebXRKuavoBridge:
             self._fault("ONLY_HALF_UP_BODY_REQUIRED")
             return
         if not self._feedback_ready():
+            return
+        if not self.adapter_status:
+            return
+        if self.adapter_status.get("teleop_side", "both") != self.teleop_side:
+            self._fault("TELEOP_SIDE_MISMATCH")
             return
         if not self.precheck_publishers_checked:
             external = self._active_arm_publishers()
@@ -686,36 +769,42 @@ class QuestWebXRKuavoBridge:
         if require_new_status:
             self.recovery_gate.last_serial = self.adapter_status_serial
 
-    def _process_recovery_abort_gesture(self, now, points):
-        scores = [
-            hand_open_fist_score(points[side]) for side in ("left", "right")
-        ]
-        both_fist = all(
-            score is not None and score < self.gesture.fist_ratio
-            for score in scores
-        )
-        if not both_fist:
+    def _menu_stop_elapsed(self, now, wrists, points):
+        detected = self.gesture.stop_pose(points)
+        if self.teleop_side != "both":
+            return self.menu_stop_stillness.update(
+                now, detected, wrists[self.teleop_side]
+            )
+        if not detected:
+            self.exit_gesture_t0 = None
+            return None
+        if self.exit_gesture_t0 is None:
+            self.exit_gesture_t0 = now
+        return now - self.exit_gesture_t0
+
+    def _process_recovery_abort_gesture(self, now, points, wrists):
+        elapsed = self._menu_stop_elapsed(now, wrists, points)
+        if elapsed is None:
             self.recovery_abort_t0 = None
             return False
         if self.recovery_abort_t0 is None:
             self.recovery_abort_t0 = now
-            # Starting the explicit abort gesture must never let a recovery
-            # ramp continue moving while the operator is deciding to pause.
-            # It is also a menu gesture, so do not forward the closed-fist
-            # command to the robot fingers.
-            self._publish_neutral_hands()
+            if self.teleop_side == "both":
+                self._publish_neutral_hands()
             self._publish_adapter_mode("hold")
             self.recovery_phase = "seek_safe"
-            self._set_state(self.RECOVERABLE_SAFETY_HOLD)
+            # Do not reset the menu gate while switching RAMP to HOLD.
+            self.state = self.RECOVERABLE_SAFETY_HOLD
+            self.state_entered = now
             self._reset_recovery_gate(require_new_status=True)
-        elapsed = now - self.recovery_abort_t0
+        if self.teleop_side != "both" and self.hand_follow_enabled:
+            self._publish_hand_follow(False)
         self._update_named_hud(
-            "RECOVERY_ABORT_COUNTDOWN",
-            self.gesture.stop_hold - elapsed,
+            "RECOVERY_ABORT_COUNTDOWN", self.gesture.stop_hold - elapsed,
             elapsed / max(self.gesture.stop_hold, 1e-6),
         )
         if elapsed >= self.gesture.stop_hold:
-            self._pause("two-fist recovery abort gesture")
+            self._pause("selected-hand recovery abort gesture")
         return True
 
     def _recovery_target_safe(self, require_handoff=False,
@@ -800,7 +889,7 @@ class QuestWebXRKuavoBridge:
 
     def _handle_tracking_unavailable(self, now, reason):
         """Hold active teleoperation even when no new WebXR frame is available."""
-        if self.state == self.ACTIVE:
+        if self.state in (self.ACTIVE, self.PAUSE_CONFIRMING):
             self._begin_recoverable_hold(reason)
         elif self.state == self.RECOVERY_RAMP:
             self._begin_recoverable_hold(reason)
@@ -810,12 +899,16 @@ class QuestWebXRKuavoBridge:
             adapter_fault = self.adapter_status.get("fault")
             if adapter_fault and not adapter_fault_is_recoverable(adapter_fault):
                 self._fault("ADAPTER_{}".format(adapter_fault))
+        self.menu_stop_stillness.reset()
+        self.exit_gesture_t0 = None
         self._update_gesture_hud(self.gesture.tracking_invalid(now))
 
     def _process_recoverable_hold(
             self, now, wrists, points, tracking_valid, fresh):
         if not tracking_valid:
             self.recovery_abort_t0 = None
+            self.exit_gesture_t0 = None
+            self.menu_stop_stillness.reset()
             self._reset_recovery_gate()
             self._update_gesture_hud(self.gesture.tracking_invalid(now))
             return
@@ -824,9 +917,11 @@ class QuestWebXRKuavoBridge:
         if adapter_fault and not adapter_fault_is_recoverable(adapter_fault):
             self._fault("ADAPTER_{}".format(adapter_fault))
             return
-        if self._process_recovery_abort_gesture(now, points):
+        if self._process_recovery_abort_gesture(now, points, wrists):
             return
 
+        if not self.hand_follow_enabled:
+            self._publish_hand_follow(True)
         if not self._update_live_fingers(points, fresh):
             return
 
@@ -1049,11 +1144,11 @@ class QuestWebXRKuavoBridge:
         self.finger_retargeter.reset()
         commands = {
             side: self.finger_retargeter.update(side, landmarks[side])
-            for side in ("left", "right")
+            for side in self.sides
         }
         if any(command is None for command in commands.values()):
             return False
-        self.last_finger_command = commands
+        self.last_finger_command.update(commands)
         self.handoff_valid_frames = 0
         self.handoff_last_status_serial = self.adapter_status_serial
         self._set_state(self.CHECK_IK_HANDOFF)
@@ -1090,6 +1185,10 @@ class QuestWebXRKuavoBridge:
         message.header.stamp = rospy.Time.now()
         message.left_hand_position = [int(v) for v in finger_commands["left"]]
         message.right_hand_position = [int(v) for v in finger_commands["right"]]
+        if not self.enable_thumb_swing:
+            channel = self.finger_retargeter.thumb_swing_channel
+            message.left_hand_position[channel] = 0
+            message.right_hand_position[channel] = 0
         self.hand_pub.publish(message)
 
     def _update_live_fingers(self, points, fresh):
@@ -1097,11 +1196,11 @@ class QuestWebXRKuavoBridge:
         if fresh:
             commands = {
                 side: self.finger_retargeter.update(side, points[side])
-                for side in ("left", "right")
+                for side in self.sides
             }
             if any(command is None for command in commands.values()):
                 return False
-            self.last_finger_command = commands
+            self.last_finger_command.update(commands)
         if self.enable_hand:
             self._publish_hands(self.last_finger_command)
         return True
@@ -1129,11 +1228,11 @@ class QuestWebXRKuavoBridge:
             all(valid_hand(
                 wrists[side], points[side],
                 self.gesture.hand_size_min, self.gesture.hand_size_max,
-            ) for side in ("left", "right"))
+            ) for side in self.sides)
         )
 
     def _process_pause_gestures(self, now, wrists, points, head, fresh):
-        pinching = both_hands_pinching(points, self.pinch_threshold)
+        pinching = both_hands_pinching(points, self.pinch_threshold, self.sides)
         if pinching:
             # Pinch has explicit priority in the pause menu.  A pinching hand
             # can still look open to the four-fingertip start detector, so do
@@ -1173,9 +1272,9 @@ class QuestWebXRKuavoBridge:
             return
         self._update_named_hud("PAUSED_HOLD")
 
-    def _process_exit_confirmation(self, now, points):
+    def _process_exit_confirmation(self, now, points, wrists):
         if self.state == self.EXIT_CONFIRM_RELEASE:
-            pinching = both_hands_pinching(points, self.pinch_threshold)
+            pinching = both_hands_pinching(points, self.pinch_threshold, self.sides)
             if pinching:
                 self.exit_gesture_t0 = None
                 self._update_named_hud("EXIT_CONFIRM_RELEASE", self.exit_release_hold)
@@ -1191,18 +1290,10 @@ class QuestWebXRKuavoBridge:
                 self.exit_gesture_t0 = None
                 self._set_state(self.EXIT_CONFIRM_PENDING)
             return
-        both_fist = all(
-            hand_open_fist_score(points[side]) is not None and
-            hand_open_fist_score(points[side]) < self.gesture.fist_ratio
-            for side in ("left", "right")
-        )
-        if not both_fist:
-            self.exit_gesture_t0 = None
+        elapsed = self._menu_stop_elapsed(now, wrists, points)
+        if elapsed is None:
             self._update_named_hud("EXIT_FIST_COUNTDOWN", self.exit_fist_hold)
             return
-        if self.exit_gesture_t0 is None:
-            self.exit_gesture_t0 = now
-        elapsed = now - self.exit_gesture_t0
         self._update_named_hud(
             "EXIT_FIST_COUNTDOWN", self.exit_fist_hold - elapsed,
             elapsed / max(self.exit_fist_hold, 1e-6),
@@ -1213,6 +1304,21 @@ class QuestWebXRKuavoBridge:
 
     def _tick(self, _event):
         with self.lock:
+            if (self.adapter_status and self.state not in (
+                    self.WAITING_FOR_START, self.WAITING_FOR_RELEASE) and
+                    self.adapter_status.get("teleop_side", "both") != self.teleop_side):
+                self._fault("TELEOP_SIDE_MISMATCH")
+                self._publish_status(self.state)
+                return
+            if (self.real_arm_output_guard is not None and
+                    self.real_motion_armed and self.state not in (
+                        self.WAITING_FOR_START, self.WAITING_FOR_RELEASE,
+                        self.SAFETY_FAULT)):
+                reason = self.real_arm_output_guard.block_reason()
+                if reason:
+                    self._fault("REAL_ARM_OUTPUT_GUARD: " + reason)
+                    self._publish_status(self.state)
+                    return
             if not self.webxr.is_alive():
                 self._fault("WEBXR_SERVER_FAILED")
                 self._publish_status(self.state)
@@ -1282,27 +1388,21 @@ class QuestWebXRKuavoBridge:
             self.last_sample_fresh = fresh
             if fresh:
                 try:
-                    left_wrist, left_points = webxr_hand_frame(
-                        sample["left_hand"], sample["left_landmarks"]
-                    )
-                    right_wrist, right_points = webxr_hand_frame(
-                        sample["right_hand"], sample["right_landmarks"]
-                    )
-                except (TypeError, ValueError, np.linalg.LinAlgError):
-                    self._handle_tracking_unavailable(
-                        now, "WEBXR_TRACKING_INVALID"
-                    )
+                    wrists, points = {}, {}
+                    for side in self.sides:
+                        wrists[side], points[side] = webxr_hand_frame(
+                            sample[side + "_hand"], sample[side + "_landmarks"]
+                        )
+                except (KeyError, TypeError, ValueError, np.linalg.LinAlgError):
+                    self._handle_tracking_unavailable(now, "WEBXR_TRACKING_INVALID")
                     self._publish_status(self.state, age)
                     return
-                wrists = {"left": left_wrist, "right": right_wrist}
                 if not all(valid_transform(wrist) for wrist in wrists.values()):
-                    self._handle_tracking_unavailable(
-                        now, "WEBXR_TRACKING_INVALID"
-                    )
+                    self._handle_tracking_unavailable(now, "WEBXR_TRACKING_INVALID")
                     self._publish_status(self.state, age)
                     return
                 self.latest_wrists = wrists
-                self.latest_points = {"left": left_points, "right": right_points}
+                self.latest_points = points
                 self.last_processed_timestamp = sample["timestamp"]
 
             if self.latest_wrists is None or self.latest_points is None:
@@ -1342,6 +1442,31 @@ class QuestWebXRKuavoBridge:
                 self._publish_status(self.state, age)
                 return
 
+            if self.state == self.PAUSE_CONFIRMING:
+                if not tracking_valid:
+                    self._handle_tracking_unavailable(now, "WEBXR_TRACKING_INVALID")
+                    return
+                if self.adapter_status.get("fault"):
+                    fault = self.adapter_status["fault"]
+                    if adapter_fault_is_recoverable(fault):
+                        self._begin_recoverable_hold("ADAPTER_" + fault)
+                    else:
+                        self._fault("ADAPTER_" + fault)
+                    return
+                event, hud = self.gesture.update(
+                    now, wrists, points, fresh=fresh, head=head
+                )
+                if event == "stop":
+                    self._pause("single-hand six gesture")
+                elif hud["state"] == "STOP_COUNTDOWN":
+                    self._update_named_hud(
+                        "PAUSE_CONFIRMING", hud["remaining"], hud["progress"]
+                    )
+                else:
+                    self._begin_recoverable_hold("PAUSE_CONFIRMATION_CANCELLED")
+                self._publish_status(self.state, age)
+                return
+
             if self.state == self.WAITING_FOR_START:
                 if not tracking_valid:
                     self._update_gesture_hud(self.gesture.tracking_invalid(now))
@@ -1351,6 +1476,13 @@ class QuestWebXRKuavoBridge:
                 )
                 self._update_gesture_hud(hud)
                 if event == "start":
+                    if self.require_explicit_motion_arm and not self.real_motion_armed:
+                        rospy.logwarn_throttle(
+                            5.0,
+                            "Real WebXR motion is locked; startup gesture ignored",
+                        )
+                        self._publish_status(self.state, age)
+                        return
                     self.pending_start_kind = "start"
                     self._set_state(self.WAITING_FOR_RELEASE)
                 self._publish_status(self.state, age)
@@ -1370,6 +1502,8 @@ class QuestWebXRKuavoBridge:
 
             if self.state == self.PAUSED_HOLD:
                 if not tracking_valid:
+                    self.exit_gesture_t0 = None
+                    self.menu_stop_stillness.reset()
                     self._update_gesture_hud(self.gesture.tracking_invalid(now))
                     return
                 self._process_pause_gestures(now, wrists, points, head, fresh)
@@ -1378,9 +1512,10 @@ class QuestWebXRKuavoBridge:
             if self.state in (self.EXIT_CONFIRM_RELEASE, self.EXIT_CONFIRM_PENDING):
                 if not tracking_valid:
                     self.exit_gesture_t0 = None
+                    self.menu_stop_stillness.reset()
                     self._update_gesture_hud(self.gesture.tracking_invalid(now))
                     return
-                self._process_exit_confirmation(now, points)
+                self._process_exit_confirmation(now, points, wrists)
                 return
 
             if self.state == self.WAIT_L_REACHED:
@@ -1440,7 +1575,11 @@ class QuestWebXRKuavoBridge:
                     self._fault("ADAPTER_{}".format(self.adapter_status["fault"]))
                     return
                 if self.adapter_status_serial != self.handoff_last_status_serial:
-                    ready = bool(self.adapter_status.get("ik_handoff_ready", False))
+                    ready = bool(
+                        self.adapter_status.get("ik_handoff_ready", False) and
+                        (self.teleop_side == "both" or
+                         self.adapter_status.get("teleop_reference_ready", False))
+                    )
                     self.handoff_valid_frames = (
                         self.handoff_valid_frames + 1 if ready else 0
                     )
@@ -1484,6 +1623,14 @@ class QuestWebXRKuavoBridge:
             if event == "stop":
                 self._pause("two-fist stop gesture")
                 return
+            if self.teleop_side != "both" and hud["state"] == "STOP_COUNTDOWN":
+                self._publish_adapter_mode("hold")
+                self.enabled = False
+                self._set_state(self.PAUSE_CONFIRMING)
+                self._update_named_hud(
+                    "PAUSE_CONFIRMING", hud["remaining"], hud["progress"]
+                )
+                return
             if not self._update_live_fingers(points, fresh):
                 return
             if self.enable_arm:
@@ -1523,7 +1670,7 @@ class QuestWebXRKuavoBridge:
                 "ALIGN_T_BENT_POSE", "FAULT_RECOVERY_COUNTDOWN",
                 "EXIT_PINCH_COUNTDOWN", "EXIT_CONFIRM_RELEASE",
                 "EXIT_FIST_COUNTDOWN", "RECOVERY_ABORT_COUNTDOWN",
-                "REALIGN_COUNTDOWN",
+                "REALIGN_COUNTDOWN", "PAUSE_CONFIRMING",
             )
         }
         self.webxr.set_hud(
@@ -1539,6 +1686,8 @@ class QuestWebXRKuavoBridge:
             return
         payload = {
             "state": state,
+            "teleop_side": self.teleop_side,
+            "enable_thumb_swing": self.enable_thumb_swing,
             "enabled": self.enabled,
             "fault": self.fault_reason,
             "recovery_reason": self.recovery_reason,
